@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,14 +12,23 @@ import (
 	rootfs "github.com/osmandagli/containerrt/rootfs"
 )
 
+const (
+	waitAnyChild = -1
+)
+
 func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stdout, "Usage: sudo go run ./main.go run /bin/bash")
+		os.Exit(1)
+	}
 	switch os.Args[1] {
 	case "run":
 		runParent()
 	case "child":
 		child()
 	default:
-		panic("help")
+		fmt.Fprintln(os.Stdout, "Usage: sudo go run ./main.go run /bin/bash")
+		os.Exit(1)
 	}
 }
 
@@ -29,13 +39,49 @@ func runParent() {
 	shCmd.Stdin, shCmd.Stdout, shCmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 
 	shCmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:   syscall.CLONE_NEWUTS | syscall.CLONE_NEWNS | syscall.CLONE_NEWPID,
+		Cloneflags:   syscall.CLONE_NEWUTS | syscall.CLONE_NEWPID,
 		Unshareflags: syscall.CLONE_NEWNS,
 	}
 
 	if err := shCmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: ", err)
 		os.Exit(1)
+	}
+
+	cgroupPath := "/sys/fs/cgroup/containerrt"
+
+	if err := os.MkdirAll(cgroupPath, 0755); err != nil {
+		fmt.Fprintln(os.Stderr, "Error creating cgroup dir: ", err)
+		os.Exit(1)
+	}
+
+	if err := os.WriteFile("/sys/fs/cgroup/containerrt/pids.max", fmt.Appendf(nil, "%d", 10), 0644); err != nil {
+		fmt.Fprintln(os.Stderr, "Error writing proc to cgroup: ", err)
+		os.Exit(1)
+	}
+
+	if err := os.WriteFile("/sys/fs/cgroup/containerrt/cgroup.procs", fmt.Appendf(nil, "%d", shCmd.Process.Pid), 0644); err != nil {
+		fmt.Fprintln(os.Stderr, "Error writing proc to cgroup: ", err)
+		os.Exit(1)
+	}
+
+	exitCode := 0
+	if err := shCmd.Wait(); err != nil {
+		fmt.Fprintln(os.Stderr, "error: ", err)
+		if ws, ok := shCmd.ProcessState.Sys().(syscall.WaitStatus); ok {
+			exitCode = exitCodeFromStatus(ws)
+		} else {
+			exitCode = 1
+		}
+	}
+
+	cleanup(cgroupPath)
+	os.Exit(exitCode)
+}
+
+func cleanup(cgroupPath string) {
+	if err := os.Remove(cgroupPath); err != nil {
+		fmt.Fprintf(os.Stderr, "Error deleting the cgroup: %v, path: %v", err, cgroupPath)
 	}
 }
 
@@ -54,33 +100,58 @@ func child() {
 	}
 
 	signals := make(chan os.Signal, 1)
+	doneCh := make(chan syscall.WaitStatus, 1)
 	signal.Notify(signals, syscall.SIGCHLD, syscall.SIGTERM, syscall.SIGINT)
 
-	go receive(signals)
-
-	if err := shCmd.Run(); err != nil {
+	if err := shCmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: ", err)
 		os.Exit(1)
 	}
+
+	// Start receiving signals
+	// Has to be after the Start func. Start func sets the Process
+	go receive(signals, doneCh, shCmd.Process)
+
+	ws := <-doneCh
+	os.Exit(exitCodeFromStatus(ws))
 }
 
-func receive(signals chan os.Signal) {
+func exitCodeFromStatus(ws syscall.WaitStatus) int {
+	if ws.Signaled() {
+		fmt.Fprintln(os.Stdout, "SIGNAL is: ", ws.Signal())
+		return 128 + int(ws.Signal())
+	} else if ws.Exited() {
+		return ws.ExitStatus()
+	}
+
+	return 0
+}
+
+func receive(signals chan os.Signal, doneCh chan syscall.WaitStatus, shellProc *os.Process) {
 	for s := range signals {
 		switch s {
 		case syscall.SIGCHLD:
 			for {
-				pid, err := syscall.Wait4(-1, nil, syscall.WNOHANG, nil)
+				var wsStatus syscall.WaitStatus
+				pid, err := syscall.Wait4(waitAnyChild, &wsStatus, syscall.WNOHANG, nil)
 				if err != nil {
+					if errors.Is(err, syscall.ECHILD) {
+						break
+					}
 					fmt.Fprintln(os.Stderr, "error: ", err)
 				}
 				if pid <= 0 {
-					fmt.Fprintln(os.Stdout, "Reaper fired and did nothing.")
 					break
 				}
 				fmt.Fprintln(os.Stdout, "reaper fired and cleaned up PID ", pid)
+				if pid == shellProc.Pid {
+					doneCh <- wsStatus
+				}
 			}
 		case syscall.SIGINT, syscall.SIGTERM:
-			os.Exit(0)
+			if err := shellProc.Signal(s); err != nil {
+				fmt.Fprintln(os.Stderr, "Couldn't forward the signal: ", err)
+			}
 		default:
 			fmt.Fprintln(os.Stdout, "other signal")
 		}
