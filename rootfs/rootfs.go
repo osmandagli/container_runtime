@@ -5,10 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	unix "golang.org/x/sys/unix"
 )
 
 const (
 	mountPath = "/home/osman/Downloads/ubuntufs"
+	devPath   = "/dev"
 )
 
 func InitFs() error {
@@ -39,6 +42,30 @@ func InitFs() error {
 	}
 	if err := syscall.Rmdir(newOldRoot); err != nil {
 		return fmt.Errorf("err: %q, Rmdir: ", err)
+	}
+
+	if err := syscall.Mount("tmpfs", "/dev", "tmpfs", 0, ""); err != nil {
+		return fmt.Errorf("Error mounting dev: %v\n", err)
+	}
+
+	if err := syscall.Mknod(filepath.Join(devPath, "null"), syscall.S_IFCHR|0666, int(unix.Mkdev(1, 3))); err != nil {
+		return fmt.Errorf("Error mknod null: %v\n", err)
+	}
+
+	if err := syscall.Mknod(filepath.Join(devPath, "zero"), syscall.S_IFCHR|0666, int(unix.Mkdev(1, 5))); err != nil {
+		return fmt.Errorf("Error mknod null: %v\n", err)
+	}
+
+	if err := syscall.Mknod(filepath.Join(devPath, "full"), syscall.S_IFCHR|0666, int(unix.Mkdev(1, 7))); err != nil {
+		return fmt.Errorf("Error mknod null: %v\n", err)
+	}
+
+	if err := syscall.Mknod(filepath.Join(devPath, "random"), syscall.S_IFCHR|0666, int(unix.Mkdev(1, 8))); err != nil {
+		return fmt.Errorf("Error mknod null: %v\n", err)
+	}
+
+	if err := syscall.Mknod(filepath.Join(devPath, "tty"), syscall.S_IFCHR|0666, int(unix.Mkdev(5, 0))); err != nil {
+		return fmt.Errorf("Error mknod null: %v\n", err)
 	}
 
 	return nil
