@@ -3,9 +3,11 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	namespace "github.com/osmandagli/containerrt/namespace"
@@ -43,10 +45,19 @@ func runParent() {
 		Unshareflags: syscall.CLONE_NEWNS,
 	}
 
+	readPipe, writePipe, err := os.Pipe()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error creating Pipe: ", err)
+		os.Exit(1)
+	}
+
+	shCmd.ExtraFiles = []*os.File{readPipe}
+
 	if err := shCmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: ", err)
 		os.Exit(1)
 	}
+	readPipe.Close()
 
 	cgroupPath := "/sys/fs/cgroup/containerrt"
 
@@ -55,15 +66,23 @@ func runParent() {
 		os.Exit(1)
 	}
 
-	if err := os.WriteFile("/sys/fs/cgroup/containerrt/pids.max", fmt.Appendf(nil, "%d", 10), 0644); err != nil {
+	// Add the cgroup definitions
+	// if err := os.WriteFile(filepath.Join(cgroupPath, "memory.max"), fmt.Appendf(nil, "%d", 1183700), 0644); err != nil {
+	// 	fmt.Fprintln(os.Stderr, "Error writing proc to cgroup: ", err)
+	// 	os.Exit(1)
+	// }
+
+	if err := os.WriteFile(filepath.Join(cgroupPath, "cgroup.procs"), fmt.Appendf(nil, "%d", shCmd.Process.Pid), 0644); err != nil {
 		fmt.Fprintln(os.Stderr, "Error writing proc to cgroup: ", err)
 		os.Exit(1)
 	}
 
-	if err := os.WriteFile("/sys/fs/cgroup/containerrt/cgroup.procs", fmt.Appendf(nil, "%d", shCmd.Process.Pid), 0644); err != nil {
-		fmt.Fprintln(os.Stderr, "Error writing proc to cgroup: ", err)
+	_, err = fmt.Fprintln(writePipe, "P")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error writing to write pipe: ", err)
 		os.Exit(1)
 	}
+	writePipe.Close()
 
 	exitCode := 0
 	if err := shCmd.Wait(); err != nil {
@@ -97,6 +116,11 @@ func child() {
 	if err := rootfs.InitFs(); err != nil {
 		fmt.Fprintln(os.Stderr, "error: ", err)
 		os.Exit(1)
+	}
+
+	pipe := os.NewFile(3, "syncpipe")
+	if _, err := io.ReadAll(pipe); err != nil {
+		fmt.Fprintln(os.Stderr, "Error unable to read from read pipe: ", err)
 	}
 
 	signals := make(chan os.Signal, 1)
